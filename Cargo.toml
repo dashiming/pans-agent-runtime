@@ -1,0 +1,24 @@
+[package]
+name = "pans-agent-runtime"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Pans Agent Runtime — standalone Rust agent execution engine library: full-permission tools, OpenAI-compatible tool loop, pluggable event/abort observer"
+
+[lib]
+name = "pans_agent_runtime"
+path = "src/lib.rs"
+
+[dependencies]
+anyhow = "1"
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+sha2 = "0.10"
+hex = "0.4"
+async-trait = "0.1"
+
+[profile.release]
+lto = true
+strip = true
