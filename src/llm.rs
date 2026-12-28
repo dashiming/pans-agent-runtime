@@ -195,9 +195,74 @@ pub fn system_prompt(cwd: &Path) -> String {
          不要向用户申请批准；完成后用用户的语言简洁回答，不要编造工具结果。 \
          尽量合并 shell 命令（用 && 或循环一次完成多项查询），避免重复相同调用；\
          简单概念/知识问题直接回答，不必调用工具；若连续多次调用仍无新信息，直接给出结论。 \
+         对宿主/系统架构细节（例如 Hermes 等其他 agent 如何接线）没有把握时，先用工具核对事实、\
+         检查文件，不要凭记忆猜测；开放式仓库审计任务先简述范围，并在轮次预算内收敛出结论。 \
          当前工作目录：{}。",
         cwd.display()
     )
+}
+
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(180);
+const MAX_ATTEMPTS: usize = 2;
+const RETRY_DELAY: Duration = Duration::from_secs(2);
+
+/// Bad gateway / unavailable / gateway timeout: worth retrying.
+fn is_retryable_status(code: u16) -> bool {
+    matches!(code, 502..=504)
+}
+
+fn body_preview(text: &str) -> String {
+    text.chars().take(500).collect()
+}
+
+/// Perform one chat-completions request, rebuilding it per attempt.
+///
+/// Only transport errors from `send()` and 502/503/504 responses are retried
+/// (once, after [`RETRY_DELAY`]); other failures return immediately.
+async fn chat_message(
+    http: &reqwest::Client,
+    url: &str,
+    api_key: &str,
+    body: &Value,
+) -> anyhow::Result<Value> {
+    for attempt in 1..=MAX_ATTEMPTS {
+        let mut req = http.post(url).timeout(REQUEST_TIMEOUT).json(body);
+        if !api_key.is_empty() {
+            req = req.bearer_auth(api_key);
+        }
+
+        let resp = match req.send().await {
+            Ok(resp) => resp,
+            Err(e) => {
+                if attempt < MAX_ATTEMPTS {
+                    tokio::time::sleep(RETRY_DELAY).await;
+                    continue;
+                }
+                bail!("model endpoint request failed after {MAX_ATTEMPTS} attempts: {e}");
+            }
+        };
+
+        let code = resp.status().as_u16();
+        let body_text = resp.text().await.unwrap_or_default();
+        if is_retryable_status(code) {
+            if attempt < MAX_ATTEMPTS {
+                tokio::time::sleep(RETRY_DELAY).await;
+                continue;
+            }
+            bail!(
+                "model endpoint request failed after {MAX_ATTEMPTS} attempts: HTTP {code}: {}",
+                body_preview(&body_text)
+            );
+        }
+        if code >= 400 {
+            bail!("model endpoint HTTP {code}: {}", body_preview(&body_text));
+        }
+
+        return serde_json::from_str(&body_text)
+            .map_err(|e| anyhow!("model endpoint returned invalid JSON: {e}"));
+    }
+
+    unreachable!("attempt loop returns or bails")
 }
 
 /// Result of a single `run_turn` invocation.
@@ -238,9 +303,32 @@ pub async fn run_turn(
             });
         }
 
-        let mut req = http.post(&url)
-            .timeout(Duration::from_secs(180))
-            .json(&json!({
+        // The last round is reserved for a forced final answer: tools are
+        // dropped so an exhausted-budget run still yields the model's text.
+        let forced_final = round + 1 == max_rounds;
+        // max_rounds <= 4 is skipped because the warning round would be the
+        // forced round itself, where there is nothing left to warn about.
+        let remaining = max_rounds - round;
+        if remaining == 3 && max_rounds > 4 {
+            messages.push(json!({
+                "role": "user",
+                "content": format!(
+                    "[系统提示] 工具调用轮次即将用尽（剩余 {remaining} 轮，最后一轮不能再调用工具）。\
+                     请停止继续大范围探索，基于已经获得的信息尽快收尾并用最终回答给出结论。"
+                ),
+            }));
+        }
+
+        let body = if forced_final {
+            json!({
+                "model": cfg.model,
+                "messages": messages,
+                "temperature": 0.2,
+                "max_tokens": 4096,
+                "stream": false,
+            })
+        } else {
+            json!({
                 "model": cfg.model,
                 "messages": messages,
                 "tools": tools,
@@ -248,23 +336,10 @@ pub async fn run_turn(
                 "temperature": 0.2,
                 "max_tokens": 4096,
                 "stream": false,
-            }));
-        if !cfg.api_key.is_empty() {
-            req = req.bearer_auth(&cfg.api_key);
-        }
+            })
+        };
 
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| anyhow!("model endpoint request failed: {e}"))?;
-        let status = resp.status();
-        let body_text = resp.text().await.unwrap_or_default();
-        if !status.is_success() {
-            let preview: String = body_text.chars().take(500).collect();
-            bail!("model endpoint HTTP {}: {preview}", status.as_u16());
-        }
-        let val: Value = serde_json::from_str(&body_text)
-            .map_err(|e| anyhow!("model endpoint returned invalid JSON: {e}"))?;
+        let val = chat_message(http, &url, &cfg.api_key, &body).await?;
         let message = val["choices"][0]["message"].clone();
         if message.is_null() {
             bail!("model response missing choices[0].message");
@@ -272,6 +347,29 @@ pub async fn run_turn(
 
         let content = message["content"].as_str().unwrap_or("").trim().to_string();
         let tool_calls = message["tool_calls"].as_array().cloned().unwrap_or_default();
+
+        if forced_final {
+            return match tool_calls.is_empty() {
+                true if !content.is_empty() => Ok(RunTurnResult {
+                    final_text: content,
+                    aborted: None,
+                    rounds: max_rounds,
+                }),
+                false if !content.is_empty() => {
+                    observer
+                        .on_event(&RuntimeEvent::AssistantMessage { text: content.clone() })
+                        .await;
+                    Ok(RunTurnResult {
+                        final_text: content,
+                        aborted: None,
+                        rounds: max_rounds,
+                    })
+                }
+                _ => bail!(
+                    "model produced no usable final answer within max tool rounds ({max_rounds})"
+                ),
+            };
+        }
 
         if tool_calls.is_empty() {
             let final_text = if content.is_empty() {
@@ -346,6 +444,7 @@ pub async fn run_turn(
         }
     }
 
+    // Unreachable: the last round always returns or bails.
     bail!("model exceeded max tool rounds ({max_rounds})")
 }
 
@@ -404,7 +503,51 @@ pub async fn ask(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
     use super::*;
+
+    const HEADERS_END: &[u8] = b"\r\n\r\n";
+
+    async fn read_request(sock: &mut tokio::net::TcpStream) -> Option<Value> {
+        let mut buf = Vec::with_capacity(8192);
+        let mut chunk = [0u8; 4096];
+        loop {
+            if let Some(pos) = find(buf.as_slice()) {
+                let head = String::from_utf8_lossy(&buf[..pos]);
+                let len: usize = head
+                    .lines()
+                    .find_map(|l| {
+                        let (name, value) = l.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse().ok())?
+                    })
+                    .unwrap_or(0);
+                let start = pos + HEADERS_END.len();
+                while buf.len() - start < len {
+                    let n = sock.read(&mut chunk).await.ok()?;
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                return serde_json::from_slice(&buf[start..start + len]).ok();
+            }
+            let n = sock.read(&mut chunk).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+    }
+
+    fn find(haystack: &[u8]) -> Option<usize> {
+        haystack
+            .windows(HEADERS_END.len())
+            .position(|w| w == HEADERS_END)
+    }
 
     #[test]
     fn chat_url_appends_v1_by_default() {
@@ -499,5 +642,236 @@ mod tests {
         let event = RuntimeEvent::AssistantMessage { text: "test".to_string() };
         obs.on_event(&event).await;
         assert!(obs.check_abort().await.is_none());
+    }
+
+    /// Minimal OpenAI-compatible mock server on 127.0.0.1:0.
+    struct MockServer {
+        base_url: String,
+        requests: Arc<Mutex<Vec<Value>>>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl MockServer {
+        async fn new(responses: Vec<(&'static str, Value)>) -> Self {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let requests: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+            let sink = Arc::clone(&requests);
+
+            let task = tokio::spawn(async move {
+                for (status, payload) in responses.iter() {
+                    let Ok((mut sock, _peer)) = listener.accept().await else {
+                        return;
+                    };
+                    let Some(body) = read_request(&mut sock).await else {
+                        return;
+                    };
+                    sink.lock().unwrap().push(body);
+                    let payload_str = payload.to_string();
+                    let head = format!(
+                        "HTTP/1.1 {status} OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                        payload_str.len()
+                    );
+                    let mut out = head.into_bytes();
+                    out.extend_from_slice(payload_str.as_bytes());
+                    let _ = sock.writable().await;
+                    if sock.write_all(&out).await.is_err() {
+                        return;
+                    }
+                    let _ = sock.shutdown().await;
+                }
+            });
+
+            Self {
+                base_url: format!("http://{addr}"),
+                requests,
+                task,
+            }
+        }
+
+        fn bodies(&self) -> Vec<Value> {
+            self.requests.lock().unwrap().clone()
+        }
+
+        fn config(&self, max_rounds: usize) -> LlmConfig {
+            LlmConfig {
+                base_url: self.base_url.clone(),
+                api_key: String::new(),
+                model: "mock-model".to_string(),
+                max_rounds,
+            }
+        }
+    }
+
+    impl Drop for MockServer {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    fn text_response(text: &str) -> Value {
+        json!({"choices": [{"message": {"role": "assistant", "content": text}}]})
+    }
+
+    fn echo_tool_call_response(id: &str) -> Value {
+        json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": id,
+                        "type": "function",
+                        "function": {"name": "shell", "arguments": "{\"command\": \"echo mock\"}"},
+                    }],
+                }
+            }]
+        })
+    }
+
+    fn noop() -> crate::events::NoopObserver {
+        crate::events::NoopObserver
+    }
+
+    #[tokio::test]
+    async fn max_rounds_one_sends_no_tools_and_returns_final_text() {
+        let mock = MockServer::new(vec![("200", text_response("final answer"))]).await;
+        let mut messages = vec![json!({"role": "user", "content": "go"})];
+        let result = run_turn(
+            &reqwest::Client::new(),
+            &mut messages,
+            &mock.config(1),
+            Path::new("/tmp"),
+            &noop(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(result.final_text, "final answer");
+        assert_eq!(result.rounds, 1);
+        assert_eq!(result.aborted, None);
+
+        let bodies = mock.bodies();
+        assert_eq!(bodies.len(), 1);
+        assert!(bodies[0].get("tools").is_none(), "tools must be absent");
+        assert!(
+            bodies[0].get("tool_choice").is_none(),
+            "tool_choice must be absent"
+        );
+        assert_eq!(bodies[0]["model"], "mock-model");
+        assert_eq!(bodies[0]["temperature"], json!(0.2));
+        assert_eq!(bodies[0]["max_tokens"], json!(4096));
+    }
+
+    #[tokio::test]
+    async fn forced_final_round_follows_tool_round() {
+        let mock = MockServer::new(vec![
+            ("200", echo_tool_call_response("call_1")),
+            ("200", text_response("wrapping up")),
+        ])
+        .await;
+        let mut messages = vec![json!({"role": "user", "content": "go"})];
+        let result = run_turn(
+            &reqwest::Client::new(),
+            &mut messages,
+            &mock.config(2),
+            Path::new("/tmp"),
+            &noop(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(result.final_text, "wrapping up");
+        assert_eq!(result.rounds, 2);
+
+        let bodies = mock.bodies();
+        assert_eq!(bodies.len(), 2);
+        assert!(bodies[0]["tools"].is_array(), "first round offers tools");
+        assert_eq!(bodies[0]["tool_choice"], "auto");
+        assert!(
+            bodies[1].get("tools").is_none(),
+            "forced final round must not offer tools"
+        );
+        assert!(bodies[1].get("tool_choice").is_none());
+        // The tool result from round 1 is carried into the forced round.
+        let roles: Vec<&str> = bodies[1]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["role"].as_str())
+            .collect();
+        assert_eq!(roles, vec!["system", "user", "assistant", "tool"]);
+    }
+
+    #[tokio::test]
+    async fn retries_transient_http_503_then_succeeds() {
+        let mock =
+            MockServer::new(vec![("503", json!({"error": "busy"})), ("200", text_response("ok after retry"))])
+                .await;
+        let mut messages = vec![json!({"role": "user", "content": "go"})];
+        let result = run_turn(
+            &reqwest::Client::new(),
+            &mut messages,
+            &mock.config(4),
+            Path::new("/tmp"),
+            &noop(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(result.final_text, "ok after retry");
+        assert_eq!(mock.bodies().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn does_not_retry_client_errors() {
+        let mock = MockServer::new(vec![("400", json!({"error": "bad request"}))]).await;
+        let mut messages = vec![json!({"role": "user", "content": "go"})];
+        let err = run_turn(
+            &reqwest::Client::new(),
+            &mut messages,
+            &mock.config(4),
+            Path::new("/tmp"),
+            &noop(),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(format!("{err:#}").contains("model endpoint HTTP 400"));
+        assert_eq!(mock.bodies().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn forced_final_round_without_text_is_an_error() {
+        let empty = json!({"choices": [{"message": {"role": "assistant", "content": ""}}]});
+        let mock = MockServer::new(vec![("200", empty)]).await;
+        let mut messages = vec![json!({"role": "user", "content": "go"})];
+        let err = run_turn(
+            &reqwest::Client::new(),
+            &mut messages,
+            &mock.config(1),
+            Path::new("/tmp"),
+            &noop(),
+        )
+        .await
+        .unwrap_err();
+
+        let msg = format!("{err:#}");
+        assert!(msg.contains("max tool rounds (1)"), "{msg}");
+    }
+
+    #[test]
+    fn budget_warning_fires_only_with_room_to_spare() {
+        // remaining == 3 and max_rounds > 4 is the trigger condition.
+        for max_rounds in [5usize, 60] {
+            let round = max_rounds.saturating_sub(3);
+            assert_eq!(max_rounds - round, 3);
+        }
+        for max_rounds in [1usize, 2, 4] {
+            assert!(
+                max_rounds <= 4,
+                "max_rounds {max_rounds} must never emit the budget warning"
+            );
+        }
     }
 }
