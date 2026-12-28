@@ -1,6 +1,6 @@
 [package]
 name = "pans-agent-runtime"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2021"
 license = "MIT"
 description = "Pans Agent Runtime — standalone Rust agent execution engine library: full-permission tools, OpenAI-compatible tool loop, pluggable event/abort observer"

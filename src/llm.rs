@@ -37,6 +37,19 @@ pub fn chat_url(base: &str) -> String {
     }
 }
 
+/// Output budget per request. 4096 let long-reasoning models (e.g. local
+/// Qwen4) spend the whole window on reasoning and return an empty answer.
+const MAX_TOKENS: u32 = 16384;
+
+/// Add per-model request tuning. Only Qwen models get `reasoning_effort`;
+/// other OpenAI-compatible endpoints must receive the previous body verbatim
+/// (unknown fields would 400 on those servers).
+fn apply_model_tuning(body: &mut Value, cfg: &LlmConfig) {
+    if cfg.model.to_ascii_lowercase().contains("qwen") {
+        body["reasoning_effort"] = json!("low");
+    }
+}
+
 fn tool_def(name: &str, description: &str, params: Value, required: Vec<&str>) -> Value {
     json!({
         "type": "function",
@@ -337,12 +350,12 @@ pub async fn run_turn(
             }));
         }
 
-        let body = if forced_final {
+        let mut body = if forced_final {
             json!({
                 "model": cfg.model,
                 "messages": messages,
                 "temperature": 0.2,
-                "max_tokens": 4096,
+                "max_tokens": MAX_TOKENS,
                 "stream": false,
             })
         } else {
@@ -352,10 +365,11 @@ pub async fn run_turn(
                 "tools": tools,
                 "tool_choice": "auto",
                 "temperature": 0.2,
-                "max_tokens": 4096,
+                "max_tokens": MAX_TOKENS,
                 "stream": false,
             })
         };
+        apply_model_tuning(&mut body, cfg);
 
         let val = chat_message(http, &url, &cfg.api_key, &body).await?;
         let message = val["choices"][0]["message"].clone();
@@ -387,13 +401,14 @@ pub async fn run_turn(
                 "content": "你刚才输出的不是给用户的最终回答（是空回复或工具调用格式），工具已经不能再调用。\
                             请直接用自然语言总结已经获得的结果，回答用户最初的问题，不要输出任何工具调用标签。",
             }));
-            let repair_body = json!({
+            let mut repair_body = json!({
                 "model": cfg.model,
                 "messages": messages,
                 "temperature": 0.2,
-                "max_tokens": 4096,
+                "max_tokens": MAX_TOKENS,
                 "stream": false,
             });
+            apply_model_tuning(&mut repair_body, cfg);
             let repair_val = chat_message(http, &url, &cfg.api_key, &repair_body).await?;
             let repaired =
                 repair_val["choices"][0]["message"]["content"].as_str().unwrap_or("").trim();
@@ -803,7 +818,64 @@ mod tests {
         );
         assert_eq!(bodies[0]["model"], "mock-model");
         assert_eq!(bodies[0]["temperature"], json!(0.2));
-        assert_eq!(bodies[0]["max_tokens"], json!(4096));
+        assert_eq!(bodies[0]["max_tokens"], json!(16384));
+    }
+
+    fn config_with_model(base_url: &str, model: &str, max_rounds: usize) -> LlmConfig {
+        LlmConfig {
+            base_url: base_url.to_string(),
+            api_key: String::new(),
+            model: model.to_string(),
+            max_rounds,
+        }
+    }
+
+    #[tokio::test]
+    async fn qwen_model_request_includes_low_reasoning_effort() {
+        let mock = MockServer::new(vec![("200", text_response("ok"))]).await;
+        let mut messages = vec![json!({"role": "user", "content": "go"})];
+        let cfg = config_with_model(&mock.base_url, "local27b/Qwen4-35B-a3b", 1);
+        run_turn(&reqwest::Client::new(), &mut messages, &cfg, Path::new("/tmp"), &noop())
+            .await
+            .unwrap();
+
+        let bodies = mock.bodies();
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(bodies[0]["reasoning_effort"], json!("low"));
+    }
+
+    #[tokio::test]
+    async fn non_qwen_model_request_omits_reasoning_effort() {
+        let mock = MockServer::new(vec![("200", text_response("ok"))]).await;
+        let mut messages = vec![json!({"role": "user", "content": "go"})];
+        let cfg = config_with_model(&mock.base_url, "gpt-4o", 1);
+        run_turn(&reqwest::Client::new(), &mut messages, &cfg, Path::new("/tmp"), &noop())
+            .await
+            .unwrap();
+
+        let bodies = mock.bodies();
+        assert_eq!(bodies.len(), 1);
+        assert!(
+            bodies[0].get("reasoning_effort").is_none(),
+            "non-Qwen endpoints must not receive reasoning_effort"
+        );
+    }
+
+    #[test]
+    fn qwen_tuning_applies_to_all_request_variants() {
+        let cfg = LlmConfig {
+            model: "qwen4-35b-a3b".to_string(),
+            ..LlmConfig::default()
+        };
+        for body in [
+            json!({"model": cfg.model}),
+            json!({"model": cfg.model, "tools": []}),
+            json!({"model": cfg.model, "temperature": 0.2}),
+        ] {
+            let mut body = body;
+            apply_model_tuning(&mut body, &cfg);
+            assert_eq!(body["reasoning_effort"], json!("low"));
+        }
     }
 
     #[tokio::test]
