@@ -265,6 +265,15 @@ async fn chat_message(
     unreachable!("attempt loop returns or bails")
 }
 
+/// Detect pseudo tool-call markup leaking into `content` when the model
+/// cannot emit real tool calls (observed with some local models on the
+/// forced no-tools final round).
+fn looks_like_pseudo_tool_call(text: &str) -> bool {
+    const MARKERS: [&str; 4] = ["<tool_call", "<function=", "<tool_use", "<|tool_call"];
+    let lowered = text.to_ascii_lowercase();
+    MARKERS.iter().any(|m| lowered.contains(m))
+}
+
 /// Result of a single `run_turn` invocation.
 #[derive(Debug)]
 pub struct RunTurnResult {
@@ -319,6 +328,15 @@ pub async fn run_turn(
             }));
         }
 
+        if forced_final {
+            messages.push(json!({
+                "role": "user",
+                "content": "[系统提示] 工具调用已结束，本轮禁止再调用任何工具。\
+                             请只用自然语言，基于以上工具结果直接给出最终结论；\
+                             禁止输出 <tool_call>、<function=...> 或任何工具调用格式。",
+            }));
+        }
+
         let body = if forced_final {
             json!({
                 "model": cfg.model,
@@ -349,26 +367,51 @@ pub async fn run_turn(
         let tool_calls = message["tool_calls"].as_array().cloned().unwrap_or_default();
 
         if forced_final {
-            return match tool_calls.is_empty() {
-                true if !content.is_empty() => Ok(RunTurnResult {
+            if tool_calls.is_empty() && !content.is_empty() && !looks_like_pseudo_tool_call(&content)
+            {
+                return Ok(RunTurnResult {
                     final_text: content,
                     aborted: None,
                     rounds: max_rounds,
-                }),
-                false if !content.is_empty() => {
-                    observer
-                        .on_event(&RuntimeEvent::AssistantMessage { text: content.clone() })
-                        .await;
-                    Ok(RunTurnResult {
-                        final_text: content,
-                        aborted: None,
-                        rounds: max_rounds,
+                });
+            }
+
+            // One repair attempt, still forced with no tools: the model
+            // produced an empty reply or leaked tool-call markup into content.
+            messages.push(json!({
+                "role": "assistant",
+                "content": if content.is_empty() { json!("(未给出最终回答)") } else { json!(content) },
+            }));
+            messages.push(json!({
+                "role": "user",
+                "content": "你刚才输出的不是给用户的最终回答（是空回复或工具调用格式），工具已经不能再调用。\
+                            请直接用自然语言总结已经获得的结果，回答用户最初的问题，不要输出任何工具调用标签。",
+            }));
+            let repair_body = json!({
+                "model": cfg.model,
+                "messages": messages,
+                "temperature": 0.2,
+                "max_tokens": 4096,
+                "stream": false,
+            });
+            let repair_val = chat_message(http, &url, &cfg.api_key, &repair_body).await?;
+            let repaired =
+                repair_val["choices"][0]["message"]["content"].as_str().unwrap_or("").trim();
+            if !repaired.is_empty() && !looks_like_pseudo_tool_call(repaired) {
+                observer
+                    .on_event(&RuntimeEvent::AssistantMessage {
+                        text: repaired.to_string(),
                     })
-                }
-                _ => bail!(
-                    "model produced no usable final answer within max tool rounds ({max_rounds})"
-                ),
-            };
+                    .await;
+                return Ok(RunTurnResult {
+                    final_text: repaired.to_string(),
+                    aborted: None,
+                    rounds: max_rounds,
+                });
+            }
+            bail!(
+                "model produced no usable final answer within max tool rounds ({max_rounds})"
+            );
         }
 
         if tool_calls.is_empty() {
@@ -800,7 +843,17 @@ mod tests {
             .iter()
             .filter_map(|m| m["role"].as_str())
             .collect();
-        assert_eq!(roles, vec!["system", "user", "assistant", "tool"]);
+        assert_eq!(roles, vec!["system", "user", "assistant", "tool", "user"]);
+        let last = bodies[1]["messages"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap();
+        assert_eq!(last["role"], "user");
+        assert!(last["content"]
+            .as_str()
+            .unwrap()
+            .contains("工具调用已结束"));
     }
 
     #[tokio::test]
@@ -844,7 +897,9 @@ mod tests {
     #[tokio::test]
     async fn forced_final_round_without_text_is_an_error() {
         let empty = json!({"choices": [{"message": {"role": "assistant", "content": ""}}]});
-        let mock = MockServer::new(vec![("200", empty)]).await;
+        // Empty forced-final reply triggers one repair request, which is also
+        // empty here, so the run bails after the single repair attempt.
+        let mock = MockServer::new(vec![("200", empty.clone()), ("200", empty)]).await;
         let mut messages = vec![json!({"role": "user", "content": "go"})];
         let err = run_turn(
             &reqwest::Client::new(),
@@ -858,6 +913,62 @@ mod tests {
 
         let msg = format!("{err:#}");
         assert!(msg.contains("max tool rounds (1)"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn pseudo_tool_call_content_triggers_one_repair_request() {
+        let pseudo = "<tool_call>\n<function=shell>\n<parameter=command>\necho C\n</parameter>\n</function>\n</tool_call>";
+        let mock = MockServer::new(vec![
+            ("200", text_response(pseudo)),
+            ("200", text_response("全部结果：A B C")),
+        ])
+        .await;
+        let mut messages = vec![json!({"role": "user", "content": "go"})];
+        let result = run_turn(
+            &reqwest::Client::new(),
+            &mut messages,
+            &mock.config(1),
+            Path::new("/tmp"),
+            &noop(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(result.final_text, "全部结果：A B C");
+        assert_eq!(result.rounds, 1);
+        assert_eq!(result.aborted, None);
+
+        let bodies = mock.bodies();
+        assert_eq!(bodies.len(), 2, "both requests must be tool-free");
+        for body in &bodies {
+            assert!(body.get("tools").is_none(), "tools must be absent");
+            assert!(body.get("tool_choice").is_none(), "tool_choice absent");
+        }
+
+        let repair_msgs = bodies[1]["messages"].as_array().unwrap();
+        let last = repair_msgs.last().unwrap();
+        assert_eq!(last["role"], "user");
+        assert!(last["content"]
+            .as_str()
+            .unwrap()
+            .contains("不要输出任何工具调用标签"));
+        let second_last = &repair_msgs[repair_msgs.len() - 2];
+        assert_eq!(second_last["role"], "assistant");
+        assert!(second_last["content"].as_str().unwrap().contains("<tool_call"));
+    }
+
+    #[test]
+    fn pseudo_tool_call_detection() {
+        assert!(looks_like_pseudo_tool_call(
+            "<tool_call>\n<function=shell>\n</tool_call>"
+        ));
+        assert!(looks_like_pseudo_tool_call("<function=read>"));
+        assert!(looks_like_pseudo_tool_call("<tool_use>{\"name\":\"shell\"}"));
+        assert!(looks_like_pseudo_tool_call("<|tool_call>call:shell<|call>"));
+        assert!(looks_like_pseudo_tool_call("prefix <TOOL_CALL suffix"));
+        assert!(!looks_like_pseudo_tool_call("全部结果：A B C"));
+        assert!(!looks_like_pseudo_tool_call(""));
+        assert!(!looks_like_pseudo_tool_call("the echo command returned 0"));
     }
 
     #[test]
