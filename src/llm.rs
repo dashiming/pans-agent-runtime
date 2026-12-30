@@ -561,51 +561,12 @@ pub async fn ask(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
 
-    const HEADERS_END: &[u8] = b"\r\n\r\n";
-
-    async fn read_request(sock: &mut tokio::net::TcpStream) -> Option<Value> {
-        let mut buf = Vec::with_capacity(8192);
-        let mut chunk = [0u8; 4096];
-        loop {
-            if let Some(pos) = find(buf.as_slice()) {
-                let head = String::from_utf8_lossy(&buf[..pos]);
-                let len: usize = head
-                    .lines()
-                    .find_map(|l| {
-                        let (name, value) = l.split_once(':')?;
-                        name.eq_ignore_ascii_case("content-length")
-                            .then(|| value.trim().parse().ok())?
-                    })
-                    .unwrap_or(0);
-                let start = pos + HEADERS_END.len();
-                while buf.len() - start < len {
-                    let n = sock.read(&mut chunk).await.ok()?;
-                    if n == 0 {
-                        break;
-                    }
-                    buf.extend_from_slice(&chunk[..n]);
-                }
-                return serde_json::from_slice(&buf[start..start + len]).ok();
-            }
-            let n = sock.read(&mut chunk).await.ok()?;
-            if n == 0 {
-                return None;
-            }
-            buf.extend_from_slice(&chunk[..n]);
-        }
-    }
-
-    fn find(haystack: &[u8]) -> Option<usize> {
-        haystack
-            .windows(HEADERS_END.len())
-            .position(|w| w == HEADERS_END)
-    }
 
     #[test]
     fn chat_url_appends_v1_by_default() {
@@ -702,68 +663,53 @@ mod tests {
         assert!(obs.check_abort().await.is_none());
     }
 
-    /// Minimal OpenAI-compatible mock server on 127.0.0.1:0.
+    /// OpenAI-compatible mock server backed by wiremock. The response list is
+    /// served in order through a counter closure; if a test sends more requests
+    /// than responses, the last response repeats (the old hand-rolled server
+    /// would simply hang instead).
     struct MockServer {
-        base_url: String,
-        requests: Arc<Mutex<Vec<Value>>>,
-        task: tokio::task::JoinHandle<()>,
+        server: wiremock::MockServer,
     }
 
     impl MockServer {
         async fn new(responses: Vec<(&'static str, Value)>) -> Self {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-            let requests: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
-            let sink = Arc::clone(&requests);
-
-            let task = tokio::spawn(async move {
-                for (status, payload) in responses.iter() {
-                    let Ok((mut sock, _peer)) = listener.accept().await else {
-                        return;
-                    };
-                    let Some(body) = read_request(&mut sock).await else {
-                        return;
-                    };
-                    sink.lock().unwrap().push(body);
-                    let payload_str = payload.to_string();
-                    let head = format!(
-                        "HTTP/1.1 {status} OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-                        payload_str.len()
-                    );
-                    let mut out = head.into_bytes();
-                    out.extend_from_slice(payload_str.as_bytes());
-                    let _ = sock.writable().await;
-                    if sock.write_all(&out).await.is_err() {
-                        return;
-                    }
-                    let _ = sock.shutdown().await;
-                }
-            });
-
-            Self {
-                base_url: format!("http://{addr}"),
-                requests,
-                task,
-            }
+            let server = wiremock::MockServer::start().await;
+            let codes: Vec<u16> = responses.iter().map(|(s, _)| s.parse().unwrap()).collect();
+            let bodies: Vec<String> = responses.into_iter().map(|(_, p)| p.to_string()).collect();
+            let counter = Arc::new(AtomicUsize::new(0));
+            let c = Arc::clone(&counter);
+            wiremock::Mock::given(wiremock::matchers::method("POST"))
+                .respond_with(move |_req: &wiremock::Request| {
+                    let idx = c.fetch_add(1, SeqCst).min(bodies.len() - 1);
+                    wiremock::ResponseTemplate::new(codes[idx])
+                        .set_body_raw(bodies[idx].clone(), "application/json")
+                })
+                .mount(&server)
+                .await;
+            Self { server }
         }
 
-        fn bodies(&self) -> Vec<Value> {
-            self.requests.lock().unwrap().clone()
+        fn base_url(&self) -> String {
+            self.server.uri()
+        }
+
+        async fn bodies(&self) -> Vec<Value> {
+            self.server
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|r| r.body_json::<Value>().ok())
+                .collect()
         }
 
         fn config(&self, max_rounds: usize) -> LlmConfig {
             LlmConfig {
-                base_url: self.base_url.clone(),
+                base_url: self.base_url(),
                 api_key: String::new(),
                 model: "mock-model".to_string(),
                 max_rounds,
             }
-        }
-    }
-
-    impl Drop for MockServer {
-        fn drop(&mut self) {
-            self.task.abort();
         }
     }
 
@@ -809,7 +755,7 @@ mod tests {
         assert_eq!(result.rounds, 1);
         assert_eq!(result.aborted, None);
 
-        let bodies = mock.bodies();
+        let bodies = mock.bodies().await;
         assert_eq!(bodies.len(), 1);
         assert!(bodies[0].get("tools").is_none(), "tools must be absent");
         assert!(
@@ -834,12 +780,12 @@ mod tests {
     async fn qwen_model_request_includes_low_reasoning_effort() {
         let mock = MockServer::new(vec![("200", text_response("ok"))]).await;
         let mut messages = vec![json!({"role": "user", "content": "go"})];
-        let cfg = config_with_model(&mock.base_url, "local27b/Qwen4-35B-a3b", 1);
+        let cfg = config_with_model(&mock.base_url(), "local27b/Qwen4-35B-a3b", 1);
         run_turn(&reqwest::Client::new(), &mut messages, &cfg, Path::new("/tmp"), &noop())
             .await
             .unwrap();
 
-        let bodies = mock.bodies();
+        let bodies = mock.bodies().await;
         assert_eq!(bodies.len(), 1);
         assert_eq!(bodies[0]["reasoning_effort"], json!("low"));
     }
@@ -848,12 +794,12 @@ mod tests {
     async fn non_qwen_model_request_omits_reasoning_effort() {
         let mock = MockServer::new(vec![("200", text_response("ok"))]).await;
         let mut messages = vec![json!({"role": "user", "content": "go"})];
-        let cfg = config_with_model(&mock.base_url, "gpt-4o", 1);
+        let cfg = config_with_model(&mock.base_url(), "gpt-4o", 1);
         run_turn(&reqwest::Client::new(), &mut messages, &cfg, Path::new("/tmp"), &noop())
             .await
             .unwrap();
 
-        let bodies = mock.bodies();
+        let bodies = mock.bodies().await;
         assert_eq!(bodies.len(), 1);
         assert!(
             bodies[0].get("reasoning_effort").is_none(),
@@ -899,7 +845,7 @@ mod tests {
         assert_eq!(result.final_text, "wrapping up");
         assert_eq!(result.rounds, 2);
 
-        let bodies = mock.bodies();
+        let bodies = mock.bodies().await;
         assert_eq!(bodies.len(), 2);
         assert!(bodies[0]["tools"].is_array(), "first round offers tools");
         assert_eq!(bodies[0]["tool_choice"], "auto");
@@ -945,7 +891,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(result.final_text, "ok after retry");
-        assert_eq!(mock.bodies().len(), 2);
+        assert_eq!(mock.bodies().await.len(), 2);
     }
 
     #[tokio::test]
@@ -963,7 +909,7 @@ mod tests {
         .unwrap_err();
 
         assert!(format!("{err:#}").contains("model endpoint HTTP 400"));
-        assert_eq!(mock.bodies().len(), 1);
+        assert_eq!(mock.bodies().await.len(), 1);
     }
 
     #[tokio::test]
@@ -1010,7 +956,7 @@ mod tests {
         assert_eq!(result.rounds, 1);
         assert_eq!(result.aborted, None);
 
-        let bodies = mock.bodies();
+        let bodies = mock.bodies().await;
         assert_eq!(bodies.len(), 2, "both requests must be tool-free");
         for body in &bodies {
             assert!(body.get("tools").is_none(), "tools must be absent");
