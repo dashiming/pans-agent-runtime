@@ -1,11 +1,12 @@
 // Pans vector-memory support: five tools (`memory_search`, `memory_write`,
 // `memory_update`, `memory_delete`, `memory_recall`) plus a best-effort
-// per-turn prefetch of pinned user preferences and globally relevant knowledge.
-// All storage lives in the Pans `pans_memories` table behind its REST API.
+// per-turn prefetch layered as L0 core profile, L1 pinned preferences, L2
+// contextual preferences and globally relevant knowledge. All storage lives in
+// the Pans `pans_memories` table behind its REST API.
 
 use std::time::Duration;
 
-use anyhow::{bail, Context as _, Result};
+use anyhow::{anyhow, bail, Context as _, Result};
 use serde_json::{json, Value};
 
 /// Pans memory service connection + identity used for the memory tools.
@@ -16,7 +17,7 @@ pub struct MemoryConfig {
     pub user_id: String,
     pub session_id: String,
     pub source: String,
-    /// Fetch preferences + relevant global knowledge before each turn.
+    /// Fetch the profile / preference / knowledge layers before each turn.
     pub prefetch: bool,
 }
 
@@ -36,6 +37,11 @@ impl Default for MemoryConfig {
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const PREFETCH_PREFERENCE_LIMIT: u64 = 8;
 const PREFETCH_KNOWLEDGE_LIMIT: u64 = 5;
+/// L0 core profile and L2 contextual preferences, both small on purpose.
+const PREFETCH_PROFILE_LIMIT: u64 = 8;
+const PREFETCH_CONTEXT_LIMIT: u64 = 3;
+/// Epoch marker written into a memory it supersedes.
+const SUPERSEDED_MARK: &str = "1970-01-01T00:00:00Z";
 /// How many candidates to inspect when looking for a duplicate to merge into.
 const DEDUPE_QUERY_LIMIT: u64 = 3;
 /// Hybrid-search score at or above which two memories count as the same one.
@@ -102,20 +108,95 @@ fn json_patch(
     json_request(http, cfg, reqwest::Method::PATCH, url, body)
 }
 
-/// Pinned user preferences (`memory_type=preference`, `scope=user`, `pinned=true`).
-/// Only these reach the system prompt, so the injected prefix stays stable no
-/// matter which preferences were written most recently.
+/// GET `/memories` with the given query parameters.
+async fn list_memories(
+    http: &reqwest::Client,
+    cfg: &MemoryConfig,
+    params: &[(&str, &str)],
+) -> Result<Vec<Value>> {
+    let url = format!(
+        "{}/pans/api/memories?{}",
+        cfg.base_url.trim_end_matches('/'),
+        urlencode_query(params)
+    );
+    let val = send_json(get(http, cfg, url)).await?;
+    Ok(json_array(val))
+}
+
+/// L0 core user profile (`memory_type=profile`), pinned or not: it is small and
+/// authoritative, so it always reaches the system prompt.
+async fn list_core_profile(
+    http: &reqwest::Client,
+    cfg: &MemoryConfig,
+) -> Result<Vec<Value>> {
+    list_memories(
+        http,
+        cfg,
+        &[
+            ("memory_type", "profile"),
+            ("scope", "user"),
+            ("user_id", &cfg.user_id),
+            ("limit", &PREFETCH_PROFILE_LIMIT.to_string()),
+        ],
+    )
+    .await
+}
+
+/// L1 pinned user preferences (`memory_type=preference`, `scope=user`,
+/// `pinned=true`). Only these reach the system prompt, so the injected prefix
+/// stays stable no matter which preferences were written most recently.
 async fn list_pinned_preferences(
     http: &reqwest::Client,
     cfg: &MemoryConfig,
 ) -> Result<Vec<Value>> {
-    let url = format!(
-        "{}/pans/api/memories?memory_type=preference&scope=user&user_id={}&pinned=true&limit={PREFETCH_PREFERENCE_LIMIT}",
-        cfg.base_url.trim_end_matches('/'),
-        urlencode(&cfg.user_id)
-    );
-    let val = send_json(get(http, cfg, url)).await?;
-    Ok(json_array(val))
+    list_memories(
+        http,
+        cfg,
+        &[
+            ("memory_type", "preference"),
+            ("scope", "user"),
+            ("user_id", &cfg.user_id),
+            ("pinned", "true"),
+            ("limit", &PREFETCH_PREFERENCE_LIMIT.to_string()),
+        ],
+    )
+    .await
+}
+
+/// L2 contextual user preferences: relevance-ranked for the current turn, so
+/// they land in the dynamic part of the block instead of the stable one.
+async fn query_context_preferences(
+    http: &reqwest::Client,
+    cfg: &MemoryConfig,
+    query: &str,
+) -> Result<Vec<Value>> {
+    query_memories(
+        http,
+        cfg,
+        json!({
+            "query": query,
+            "memory_type": "preference",
+            "tier": "context",
+            "scope": "user",
+            "user_id": cfg.user_id,
+            "limit": PREFETCH_CONTEXT_LIMIT,
+        }),
+    )
+    .await
+}
+
+/// Relevant globally-scoped knowledge for the current turn.
+async fn query_global_knowledge(
+    http: &reqwest::Client,
+    cfg: &MemoryConfig,
+    query: &str,
+) -> Result<Vec<Value>> {
+    query_memories(
+        http,
+        cfg,
+        json!({"query": query, "scope": "global", "limit": PREFETCH_KNOWLEDGE_LIMIT}),
+    )
+    .await
 }
 
 /// Hybrid vector + keyword search over stored memories.
@@ -154,6 +235,14 @@ fn urlencode(s: &str) -> String {
         }
     }
     out
+}
+
+fn urlencode_query(params: &[(&str, &str)]) -> String {
+    params
+        .iter()
+        .map(|(k, v)| format!("{}={}", urlencode(k), urlencode(v)))
+        .collect::<Vec<_>>()
+        .join("&")
 }
 
 fn arg_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
@@ -221,8 +310,12 @@ fn section_bullets(items: &[Value], empty: &str, budget: usize) -> String {
 fn usage_rules() -> &'static str {
     "### 记忆使用规则\n\
      - 需要更多记忆时先调用 memory_search，不要凭空编造。\n\
-     - 个人偏好写入：memory_write(memory_type=\"preference\", metadata={\"scope\":\"user\"})；明确要求长期固定记住的偏好再加 metadata={\"pinned\":true}（只有置顶偏好会自动注入）。\n\
-     - 全局知识写入：memory_write(memory_type=\"knowledge\", metadata={\"scope\":\"global\"})。\n\
+     - 上面的记忆分三层：用户核心画像（profile，最权威）、稳定偏好（pinned=true 的 preference）、相关记忆（动态检索结果，可能与当前请求相关但未必仍然有效）；冲突时以画像 > 稳定偏好 > 动态相关为准。\n\
+     - 用户核心画像写入：memory_write(memory_type=\"profile\")（自动 scope=user、tier=core）。\n\
+     - 个人偏好写入：memory_write(memory_type=\"preference\")；默认 tier=context（只在相关时检索到），明确要求长期固定记住的加 metadata={\"pinned\":true} 才成为稳定偏好并自动注入。\n\
+     - 全局知识写入：memory_write(memory_type=\"knowledge\")。\n\
+     - 记忆可以带 metadata.confidence（0..1）、metadata.valid_until（如 \"2026-12-31\"）标注可信度与有效期；过期或被替代的记忆以 valid_until / superseded_by 为准。\n\
+     - 写入新记忆替代旧记忆时，在 metadata.supersedes 填旧记忆 id，旧记忆会自动标记为过期。\n\
      - 记忆过期或写错：先用 memory_search 找到 id，再用 memory_update 修正或 memory_delete 删除。\n\
      - 会话上下文恢复使用 memory_recall。\n\
      - 不要编造记忆内容；引用记忆时说明它来自长期记忆。"
@@ -232,42 +325,25 @@ fn header() -> String {
     "## 长期记忆（Pans 向量库）".to_string()
 }
 
+fn profile_section() -> &'static str {
+    "\n\n### 用户核心画像\n"
+}
+
 fn prefs_section() -> &'static str {
-    "\n\n### 用户偏好（已置顶）\n"
+    "\n\n### 稳定偏好\n"
 }
 
-fn knowledge_section() -> &'static str {
-    "\n\n### 全局知识（与当前请求相关）\n"
+fn relevant_section() -> &'static str {
+    "\n\n### 相关记忆（动态）\n"
 }
 
-/// Assemble the bounded memory block from fetched preference / knowledge items.
-/// The 用户偏好 section only appears when pinned preferences exist.
-fn render_block(preferences: &[Value], knowledge: &[Value], note: Option<&str>) -> String {
-    let prefs_fixed = if preferences.is_empty() {
-        0
-    } else {
-        prefs_section().chars().count()
-    };
-    let fixed = header().chars().count()
-        + usage_rules().chars().count()
-        + prefs_fixed
-        + knowledge_section().chars().count()
-        + 2
-        + note.map(|n| format!("（{n}）").chars().count()).unwrap_or(0);
-    let budget = PREFETCH_BODY_MAX_CHARS.saturating_sub(fixed);
+const NO_RELEVANT_ITEMS: &str = "- （暂无相关记忆）\n";
 
-    let mut out = header();
-    if let Some(note) = note {
-        out.push_str(&format!("\n\n（{note}）"));
-    }
 
-    if !preferences.is_empty() {
-        out.push_str(prefs_section());
-        out.push_str(&section_bullets(preferences, "", budget));
-    }
-
-    out.push_str(knowledge_section());
-    let tagged: Vec<Value> = knowledge
+/// Bullets with a `[memory_type]` prefix, so the reader can tell profile,
+/// preference and knowledge apart inside the dynamic section.
+fn with_type_tags(items: &[Value]) -> Vec<Value> {
+    items
         .iter()
         .map(|item| {
             let content = item_content(item);
@@ -279,12 +355,60 @@ fn render_block(preferences: &[Value], knowledge: &[Value], note: Option<&str>) 
                 None => json!({"content": content}),
             }
         })
-        .collect();
-    out.push_str(&section_bullets(
-        &tagged,
-        "- （暂无相关全局知识）",
-        budget,
-    ));
+        .collect()
+}
+
+/// Assemble the bounded memory block from the four fetched layers. A layer with
+/// nothing to show contributes no section at all.
+fn render_block(
+    profile: &[Value],
+    preferences: &[Value],
+    context: &[Value],
+    knowledge: &[Value],
+    note: Option<&str>,
+) -> String {
+    let stable = !profile.is_empty();
+    let prefs = !preferences.is_empty();
+    let dynamic = !context.is_empty() || !knowledge.is_empty();
+
+    let fixed = header().chars().count()
+        + usage_rules().chars().count()
+        + if stable { profile_section().chars().count() } else { 0 }
+        + if prefs { prefs_section().chars().count() } else { 0 }
+        + if dynamic { relevant_section().chars().count() } else { 0 }
+        + if dynamic { NO_RELEVANT_ITEMS.chars().count() } else { 0 }
+        + 2
+        + note.map(|n| format!("（{n}）").chars().count()).unwrap_or(0);
+    let budget = PREFETCH_BODY_MAX_CHARS.saturating_sub(fixed);
+
+    let mut out = header();
+    if let Some(note) = note {
+        out.push_str(&format!("\n\n（{note}）"));
+    }
+
+    // The two stable layers come first, then the dynamic one. Each layer spends
+    // from the same budget, so a flood in an early layer cannot push the later
+    // ones (and the usage rules) out of the block.
+    let mut budget_left = budget;
+    let mut take = |items: &[Value], empty: &str| {
+        let body = section_bullets(items, empty, budget_left);
+        budget_left = budget_left.saturating_sub(body.chars().count());
+        body
+    };
+
+    if stable {
+        out.push_str(profile_section());
+        out.push_str(&take(profile, ""));
+    }
+    if prefs {
+        out.push_str(prefs_section());
+        out.push_str(&take(preferences, ""));
+    }
+    if dynamic {
+        out.push_str(relevant_section());
+        out.push_str(&take(&with_type_tags(context), ""));
+        out.push_str(&take(&with_type_tags(knowledge), NO_RELEVANT_ITEMS));
+    }
 
     out.push('\n');
     out.push_str(usage_rules());
@@ -297,8 +421,8 @@ fn instructions_block() -> String {
 
 /// Build the memory block appended to the system prompt for one turn.
 ///
-/// Best-effort: a memory-service failure degrades to instructions-only (with a
-/// short note) so the turn never fails because of memory.
+/// Four layers, each best-effort: a failing layer is dropped (and noted) rather
+/// than failing the turn.
 pub(crate) async fn prefetch(
     http: &reqwest::Client,
     cfg: &MemoryConfig,
@@ -308,34 +432,46 @@ pub(crate) async fn prefetch(
         return instructions_block();
     }
 
-    let preferences = list_pinned_preferences(http, cfg).await;
-    let knowledge = query_memories(
-        http,
-        cfg,
-        json!({"query": query, "scope": "global", "limit": PREFETCH_KNOWLEDGE_LIMIT}),
-    )
-    .await;
+    let (profile, preferences, context, knowledge) = tokio::join!(
+        list_core_profile(http, cfg),
+        list_pinned_preferences(http, cfg),
+        query_context_preferences(http, cfg, query),
+        query_global_knowledge(http, cfg, query),
+    );
 
-    match (preferences, knowledge) {
-        (Ok(prefs), Ok(knowledge)) => render_block(&prefs, &knowledge, None),
-        (Ok(prefs), Err(err)) => render_block(
-            &prefs,
-            &[],
-            Some(&format!("记忆服务暂不可用: {err:#}")),
-        ),
-        (Err(err), Ok(knowledge)) => render_block(
-            &[],
-            &knowledge,
-            Some(&format!("记忆服务暂不可用: {err:#}")),
-        ),
-        (Err(perr), Err(kerr)) => format!(
-            "{}\n\n（记忆服务暂不可用: {:#} / {:#}）\n\n{}",
-            header(),
-            perr,
-            kerr,
-            usage_rules()
-        ),
+    let mut failures = Vec::new();
+    for (label, layer) in [
+        ("核心画像", &profile),
+        ("稳定偏好", &preferences),
+        ("相关记忆", &context),
+        ("全局知识", &knowledge),
+    ] {
+        if let Err(err) = layer {
+            failures.push(format!("{label}: {err:#}"));
+        }
     }
+    if failures.len() == 4 {
+        return format!(
+            "{}\n\n（记忆服务暂不可用: {}）\n\n{}",
+            header(),
+            failures.join("; "),
+            usage_rules()
+        );
+    }
+    let note = (!failures.is_empty())
+        .then(|| format!("部分记忆层暂不可用: {}", failures.join("; ")));
+
+    fn of<'a>(layer: &'a Result<Vec<Value>>, empty: &'a [Value]) -> &'a [Value] {
+        layer.as_deref().unwrap_or(empty)
+    }
+    let empty: &[Value] = &[];
+    render_block(
+        of(&profile, empty),
+        of(&preferences, empty),
+        of(&context, empty),
+        of(&knowledge, empty),
+        note.as_deref(),
+    )
 }
 
 /// OpenAI function definitions for the five memory tools.
@@ -362,15 +498,19 @@ pub fn tool_defs() -> Value {
             "type": "function",
             "function": {
                 "name": "memory_write",
-                "description": "保存长期记忆。个人偏好用 memory_type=\"preference\" 且 metadata.scope=\"user\"；
-                 全局知识用 memory_type=\"knowledge\" 或 \"fact\" 且 metadata.scope=\"global\"。写入前会自动查重，
-                 命中几乎相同的记忆时合并到已有 id。返回 JSON 含 id、embedded、deduped、merged、memory_type、metadata。",
+                "description": "保存长期记忆。用户核心画像用 memory_type=\"profile\"（自动 scope=user、tier=core）；
+                 个人偏好用 memory_type=\"preference\"（默认 scope=user、tier=context，加 metadata={\"pinned\":true} 才成为自动注入的稳定偏好 tier=stable）；
+                 全局知识用 memory_type=\"knowledge\"（tier=global）。写入前会自动查重，命中几乎相同的记忆时合并到已有 id。
+                 metadata.tier 可选 core / stable / context / episodic / global，不填按类型自动推导；
+                 metadata.confidence 为 0..1 的可信度（不填按 1.0）；metadata.valid_until 为记忆有效期，如 \"2026-12-31\" 或 ISO 时间；
+                 metadata.supersedes 填被本条替代的旧记忆 id，旧记忆会被标记为过期。
+                 返回 JSON 含 id、embedded、deduped、merged、memory_type、metadata，替代成功时含 superseded。",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "content": {"type": "string", "description": "记忆正文"},
-                        "memory_type": {"type": "string", "description": "记忆类型，默认 fact（可选 knowledge / fact / preference）"},
-                        "metadata": {"type": "object", "description": "元数据，如 {\"scope\":\"user\"}、{\"scope\":\"global\"}；其余字段原样保留"},
+                        "memory_type": {"type": "string", "description": "记忆类型，默认 fact（可选 profile / knowledge / fact / preference）"},
+                        "metadata": {"type": "object", "description": "元数据：scope（user / global）、tier（core / stable / context / episodic / global）、confidence（0..1）、valid_until（如 \"2026-12-31\"）、supersedes（旧记忆 id）、pinned（是否置顶）；未填的字段按类型自动补默认值"},
                     },
                     "required": ["content"],
                 },
@@ -380,15 +520,19 @@ pub fn tool_defs() -> Value {
             "type": "function",
             "function": {
                 "name": "memory_update",
-                "description": "修改已有长期记忆：更新正文、类型或元数据（例如置顶或取消置顶）。先用 memory_search 找到 id，只传需要修改的字段。返回更新后的 JSON。",
+                "description": "修改已有长期记忆：更新正文、类型或元数据（例如置顶、标注可信度或有效期）。先用 memory_search 找到 id，只传需要修改的字段。
+                 顶层 confidence / valid_until / supersedes 会并入 metadata（与 metadata 对象里的同名字段冲突时以顶层为准）。返回更新后的 JSON。",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "memory_id": {"type": "string", "description": "记忆 id，来自 memory_search 结果的 id 字段"},
                         "content": {"type": "string", "description": "新的记忆正文"},
-                        "memory_type": {"type": "string", "description": "新的记忆类型：knowledge / fact / preference"},
-                        "metadata": {"type": "object", "description": "新的元数据（整体替换旧元数据，需要保留的字段请一并传入）"},
-                        "pinned": {"type": "boolean", "description": "是否置顶：置顶后的偏好会自动注入系统提示"},
+                        "memory_type": {"type": "string", "description": "新的记忆类型：profile / knowledge / fact / preference"},
+                        "metadata": {"type": "object", "description": "新的元数据（整体替换旧元数据，需要保留的字段请一并传入）；tier 可选 core / stable / context / episodic / global"},
+                        "pinned": {"type": "boolean", "description": "是否置顶：置顶后的偏好会成为稳定偏好并自动注入系统提示"},
+                        "confidence": {"type": "number", "description": "可信度 0..1，写入 metadata.confidence"},
+                        "valid_until": {"type": "string", "description": "有效期，如 \"2026-12-31\" 或 ISO 时间，写入 metadata.valid_until"},
+                        "supersedes": {"type": "string", "description": "本条记忆替代的旧记忆 id，写入 metadata.supersedes"},
                     },
                     "required": ["memory_id"],
                 },
@@ -469,16 +613,98 @@ async fn tool_search(
     Ok(json!(query_memories(http, cfg, body).await?))
 }
 
-/// Fill in the scope / user_id / source defaults for an incoming write.
-fn resolved_metadata(cfg: &MemoryConfig, memory_type: &str, args: &Value) -> Value {
+/// Layer a memory lands in when the caller did not say: the stable layers
+/// (profile, pinned preference, global knowledge) are injected without a query,
+/// everything else is retrieved on demand.
+fn default_tier(memory_type: &str, scope: &str, metadata: &Value) -> &'static str {
+    match memory_type {
+        "profile" => "core",
+        "preference" => {
+            if is_pinned(metadata) {
+                "stable"
+            } else {
+                "context"
+            }
+        }
+        "knowledge" => "global",
+        _ if scope == "user" => "episodic",
+        _ => "global",
+    }
+}
+
+/// Reject a confidence outside 0..1 rather than storing an unusable score.
+fn validate_confidence(metadata: &Value) -> Result<()> {
+    let Some(value) = metadata.get("confidence") else {
+        return Ok(());
+    };
+    if value.is_null() {
+        return Ok(());
+    }
+    value
+        .as_f64()
+        .filter(|n| n.is_finite() && (0.0..=1.0).contains(n))
+        .map(|_| ())
+        .ok_or_else(|| anyhow!("metadata.confidence must be a number between 0 and 1"))
+}
+
+fn invalid_valid_until() -> anyhow::Error {
+    anyhow!("metadata.valid_until must be a YYYY-MM-DD date or an ISO date-time")
+}
+
+/// Accept `valid_until` as a plain date (`YYYY-MM-DD`) or an ISO date-time whose
+/// leading date is a real calendar day.
+fn validate_valid_until(metadata: &Value) -> Result<()> {
+    let Some(value) = metadata.get("valid_until") else {
+        return Ok(());
+    };
+    if value.is_null() {
+        return Ok(());
+    }
+    let text = value
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(invalid_valid_until)?;
+
+    let [year, month, day]: [u32; 3] = text
+        .split(['-', 'T', ' '])
+        .next()
+        .and_then(|date| {
+            let parts: Vec<&str> = date.split('-').collect();
+            if parts.len() != 3 || !parts.iter().all(|p| !p.is_empty() && !p.starts_with('0')) {
+                return None;
+            }
+            let parsed: Option<Vec<u32>> = parts.iter().map(|p| p.parse().ok()).collect();
+            parsed?.try_into().ok()
+        })
+        .ok_or_else(invalid_valid_until)?;
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => 0,
+    };
+    if max_day == 0 || day > max_day {
+        bail!("metadata.valid_until is not a real calendar date: {text}");
+    }
+    Ok(())
+}
+
+/// Fill in the scope / tier / confidence defaults for an incoming write.
+fn resolved_metadata(cfg: &MemoryConfig, memory_type: &str, args: &Value) -> Result<Value> {
     let mut metadata = args
         .get("metadata")
         .filter(|v| v.is_object())
         .cloned()
         .unwrap_or_else(|| json!({}));
 
+    validate_confidence(&metadata)?;
+    validate_valid_until(&metadata)?;
+
     let scope = meta_str(&metadata, "scope").unwrap_or_else(|| {
-        if memory_type == "preference" {
+        if matches!(memory_type, "preference" | "profile") {
             "user".to_string()
         } else {
             "global".to_string()
@@ -492,9 +718,22 @@ fn resolved_metadata(cfg: &MemoryConfig, memory_type: &str, args: &Value) -> Val
     if meta_str(&metadata, "source").is_none() {
         metadata["source"] = json!(cfg.source);
     }
+    if metadata.get("tier").and_then(Value::as_str).is_none() {
+        metadata["tier"] = json!(default_tier(memory_type, &scope, &metadata));
+    }
+    if metadata.get("confidence").is_none() {
+        metadata["confidence"] = json!(1.0);
+    }
 
-    metadata
+    Ok(metadata)
 }
+
+/// The id of the memory a write replaces, when the write names a different one.
+fn superseded_id(metadata: &Value, resulting_id: &str) -> Option<String> {
+    meta_str(metadata, "supersedes")
+        .filter(|id| !resulting_id.is_empty() && id != resulting_id)
+}
+
 
 /// Trim, collapse whitespace runs and lowercase, so `Foo  bar` and `foo bar`
 /// count as the same content.
@@ -608,7 +847,7 @@ async fn tool_write(
     let content =
         arg_str(args, "content").context("memory_write requires \"content\"")?;
     let memory_type = arg_str(args, "memory_type").unwrap_or("fact").to_string();
-    let metadata = resolved_metadata(cfg, &memory_type, args);
+    let metadata = resolved_metadata(cfg, &memory_type, args)?;
 
     // A duplicate without an id cannot be patched, so fall through and insert.
     let duplicate = find_duplicate(http, cfg, content, &memory_type)
@@ -632,14 +871,12 @@ async fn tool_write(
             }),
         )
         .await?;
-        return Ok(json!({
-            "id": id,
-            "embedded": true,
-            "deduped": true,
-            "merged": true,
-            "memory_type": memory_type,
-            "metadata": resp.get("metadata").cloned().unwrap_or(merged_metadata),
-        }));
+        let stored = resp.get("metadata").cloned().unwrap_or(merged_metadata);
+        let mut out = merged_write_result(&id, &memory_type, stored);
+        if let Some(old_id) = expire_superseded(http, cfg, &metadata, &id).await {
+            out["superseded"] = json!(old_id);
+        }
+        return Ok(out);
     }
 
     let url = api_url(cfg, "/memories");
@@ -656,18 +893,65 @@ async fn tool_write(
     ))
     .await?;
 
-    Ok(json!({
-        "id": resp.get("id").cloned().unwrap_or(Value::Null),
+    let id = resp.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+    let mut out = json!({
+        "id": id,
         "embedded": resp.get("embedded").cloned().unwrap_or(Value::Null),
         "deduped": false,
         "memory_type": memory_type,
+        "metadata": resp.get("metadata").cloned().unwrap_or(metadata.clone()),
+    });
+    if let Some(old_id) = expire_superseded(http, cfg, &metadata, &id).await {
+        out["superseded"] = json!(old_id);
+    }
+    Ok(out)
+}
+
+/// Shape the `memory_write` reply for a merge into an existing memory.
+fn merged_write_result(id: &str, memory_type: &str, metadata: Value) -> Value {
+    json!({
+        "id": id,
+        "embedded": true,
+        "deduped": true,
+        "merged": true,
+        "memory_type": memory_type,
         "metadata": metadata,
-    }))
+    })
+}
+
+/// Expire the memory a write supersedes, and return its id when that succeeded.
+/// Best-effort: an un-expirable old memory never fails the write.
+async fn expire_superseded(
+    http: &reqwest::Client,
+    cfg: &MemoryConfig,
+    request_metadata: &Value,
+    resulting_id: &str,
+) -> Option<String> {
+    let old_id = superseded_id(request_metadata, resulting_id)?;
+    let body = json!({"metadata": {"valid_until": SUPERSEDED_MARK, "superseded_by": resulting_id}});
+    update_memory(http, cfg, &old_id, body).await.ok()?;
+    Some(old_id)
 }
 
 /// Collect the updatable fields, keeping only the ones the caller provided, so a
-/// partial update never blanks out a stored field.
-fn patch_body(args: &Value) -> Value {
+/// partial update never blanks out a stored field. Top-level `confidence`,
+/// `valid_until` and `supersedes` land in metadata, overriding the ones from the
+/// `metadata` object.
+fn patch_body(args: &Value) -> Result<Value> {
+    let mut metadata = args
+        .get("metadata")
+        .filter(|v| v.is_object())
+        .cloned();
+    for key in ["confidence", "valid_until", "supersedes"] {
+        if let Some(value) = args.get(key) {
+            metadata.get_or_insert_with(|| json!({}))[key] = value.clone();
+        }
+    }
+    if let Some(metadata) = &metadata {
+        validate_confidence(metadata)?;
+        validate_valid_until(metadata)?;
+    }
+
     let mut body = json!({});
     if let Some(content) = arg_str(args, "content") {
         body["content"] = json!(content);
@@ -675,13 +959,13 @@ fn patch_body(args: &Value) -> Value {
     if let Some(kind) = arg_str(args, "memory_type") {
         body["memory_type"] = json!(kind);
     }
-    if let Some(metadata) = args.get("metadata").filter(|v| v.is_object()) {
-        body["metadata"] = metadata.clone();
+    if let Some(metadata) = metadata {
+        body["metadata"] = metadata;
     }
     if let Some(pinned) = args.get("pinned").and_then(Value::as_bool) {
         body["pinned"] = json!(pinned);
     }
-    body
+    Ok(body)
 }
 
 /// `memory_update`: patch an existing memory with only the given fields.
@@ -692,7 +976,7 @@ async fn tool_update(
 ) -> Result<Value> {
     let memory_id =
         arg_str(args, "memory_id").context("memory_update requires \"memory_id\"")?;
-    let body = patch_body(args);
+    let body = patch_body(args)?;
     if body.as_object().map(|o| o.is_empty()).unwrap_or(true) {
         bail!("memory_update requires at least one field to change");
     }
@@ -856,36 +1140,79 @@ mod tests {
 
     #[test]
     fn render_block_is_bounded_and_includes_rules() {
-        let prefs: Vec<Value> = (0..200)
-            .map(|i| json!({"content": format!("偏好 {i} {}", "x".repeat(200))}))
-            .collect();
-        // A flood of long preferences must not push the usage rules out.
-        let block = render_block(&prefs, &[], None);
+        let flood = |prefix: &str| -> Vec<Value> {
+            (0..200)
+                .map(|i| json!({"content": format!("{prefix} {i} {}", "x".repeat(200))}))
+                .collect()
+        };
+        // A flood in every layer must not push the usage rules out.
+        let block = render_block(&flood("画像"), &flood("偏好"), &flood("上下文"), &flood("知识"), None);
         assert!(block.chars().count() <= PREFETCH_BODY_MAX_CHARS + 1200);
         assert!(block.contains("## 长期记忆（Pans 向量库）"));
-        assert!(block.contains("### 用户偏好（已置顶）"));
-        assert!(block.contains("偏好 0"));
+        assert!(block.contains("### 用户核心画像"));
+        assert!(block.contains("### 稳定偏好"));
+        assert!(block.contains("### 相关记忆（动态）"));
+        assert!(block.contains("画像 0"));
+        // The profile flood eats the shared budget, so the later layers are cut
+        // short — but the sections and the rules all survive.
         assert!(block.contains("memory_search"));
         assert!(block.contains("memory_recall"));
 
-        let block = render_block(&[], &[], None);
-        assert!(!block.contains("### 用户偏好"));
-        assert!(block.contains("### 全局知识（与当前请求相关）"));
-        assert!(block.contains("（暂无相关全局知识）"));
+        let block = render_block(&[], &[], &[], &[], None);
+        assert!(!block.contains("### 用户核心画像"));
+        assert!(!block.contains("### 稳定偏好"));
+        assert!(!block.contains("### 相关记忆"));
+        assert!(block.contains("### 记忆使用规则"));
+    }
+
+    #[test]
+    fn render_block_orders_layers_and_omits_empty_ones() {
+        let block = render_block(
+            &[json!({"content": "后端工程师", "memory_type": "profile"})],
+            &[json!({"content": "偏好 A"})],
+            &[json!({"content": "上下文偏好 B", "memory_type": "preference"})],
+            &[json!({"content": "知识 C", "memory_type": "knowledge"})],
+            None,
+        );
+        let profile_at = block.find("### 用户核心画像").expect("profile section");
+        let stable_at = block.find("### 稳定偏好").expect("stable section");
+        let dynamic_at = block.find("### 相关记忆（动态）").expect("dynamic section");
+        let rules_at = block.find("### 记忆使用规则").expect("rules section");
+        assert!(profile_at < stable_at && stable_at < dynamic_at && dynamic_at < rules_at);
+        assert!(block.contains("后端工程师"));
+        assert!(block.contains("- 偏好 A"));
+        assert!(block.contains("[preference] 上下文偏好 B"));
+        assert!(block.contains("[knowledge] 知识 C"));
+        assert!(block.contains("metadata.confidence"));
+        assert!(block.contains("metadata.valid_until"));
+        assert!(block.contains("supersedes"));
+
+        // Only the profile layer has items: the other two sections stay out.
+        let block = render_block(
+            &[json!({"content": "只有画像"})],
+            &[],
+            &[],
+            &[],
+            None,
+        );
+        assert!(block.contains("### 用户核心画像"));
+        assert!(!block.contains("### 稳定偏好"));
+        assert!(!block.contains("### 相关记忆"));
     }
 
     #[test]
     fn render_block_drops_empty_items_and_tags_memory_type() {
         let block = render_block(
+            &[],
             &[json!({"content": "  "}), json!({"content": "偏好 A"})],
-            &[json!({"content": "", "memory_type": "fact"}), json!({"content": "知识 B"})],
+            &[],
+            &[json!({"content": "", "memory_type": "fact"}), json!({"content": "知识 B", "memory_type": "knowledge"})],
             Some("记忆服务部分可用"),
         );
         assert!(block.contains("记忆服务部分可用"));
         assert!(block.contains("偏好 A"));
-        assert!(block.contains("- 知识 B"));
-        assert!(!block.contains("[fact]"));
-        assert!(!block.contains("（暂无相关全局知识）"));
+        assert!(block.contains("[knowledge] 知识 B"));
+        assert!(!block.contains("（暂无相关记忆）"));
     }
 
     #[tokio::test]
@@ -909,12 +1236,24 @@ mod tests {
         let block = prefetch(&reqwest::Client::new(), &cfg_for(&server), "q").await;
         assert!(block.contains("包装后的偏好"));
         assert!(block.contains("包装后的知识"));
-        assert!(!block.contains("记忆服务暂不可用"));
+        assert!(!block.contains("部分记忆层暂不可用"));
     }
 
     #[tokio::test]
-    async fn prefetch_includes_preferences_and_global_knowledge() {
+    async fn prefetch_renders_profile_preferences_and_context_knowledge_in_order() {
         let server = wiremock::MockServer::start().await;
+
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/pans/api/memories"))
+            .and(wiremock::matchers::query_param("memory_type", "profile"))
+            .and(wiremock::matchers::query_param("scope", "user"))
+            .and(wiremock::matchers::query_param("user_id", "u42"))
+            .and(wiremock::matchers::query_param("limit", "8"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!([
+                {"id": "c1", "content": "用户是后端工程师", "memory_type": "profile"}
+            ])))
+            .mount(&server)
+            .await;
 
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path("/pans/api/memories"))
@@ -925,6 +1264,18 @@ mod tests {
             .and(wiremock::matchers::query_param("limit", "8"))
             .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!([
                 {"id": "p1", "content": "用户喜欢简洁的中文回答", "memory_type": "preference"}
+            ])))
+            .mount(&server)
+            .await;
+
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/pans/api/memories/query"))
+            .and(wiremock::matchers::body_json(
+                &json!({"query": "测试怎么跑", "memory_type": "preference", "tier": "context",
+                        "scope": "user", "user_id": "u42", "limit": 3}),
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!([
+                {"id": "x1", "content": "调试时喜欢看日志", "memory_type": "preference"}
             ])))
             .mount(&server)
             .await;
@@ -944,22 +1295,75 @@ mod tests {
         let block = prefetch(&reqwest::Client::new(), &cfg, "测试怎么跑").await;
 
         assert!(block.contains("## 长期记忆（Pans 向量库）"));
-        assert!(block.contains("### 用户偏好（已置顶）"));
+        assert!(block.contains("### 用户核心画像"));
+        assert!(block.contains("用户是后端工程师"));
+        assert!(block.contains("### 稳定偏好"));
         assert!(block.contains("用户喜欢简洁的中文回答"));
+        assert!(block.contains("### 相关记忆（动态）"));
+        assert!(block.contains("调试时喜欢看日志"));
         assert!(block.contains("Rust 项目使用 cargo test 运行测试"));
         assert!(block.contains("[knowledge]"));
         assert!(block.contains("memory_search"));
         assert!(block.contains("不要编造记忆内容"));
 
+        let profile_at = block.find("### 用户核心画像").expect("profile");
+        let stable_at = block.find("### 稳定偏好").expect("stable");
+        let dynamic_at = block.find("### 相关记忆（动态）").expect("dynamic");
+        let rules_at = block.find("### 记忆使用规则").expect("rules");
+        assert!(profile_at < stable_at && stable_at < dynamic_at && dynamic_at < rules_at);
+
         let requests = server.received_requests().await.unwrap();
-        let query_body: Value = requests
+        let queries: Vec<Value> = requests
             .iter()
-            .find(|r| r.url.path() == "/pans/api/memories/query")
-            .and_then(|r| r.body_json().ok())
-            .expect("query request");
-        assert_eq!(query_body["query"], json!("测试怎么跑"));
-        assert_eq!(query_body["scope"], json!("global"));
-        assert_eq!(query_body["limit"], json!(5));
+            .filter(|r| r.url.path() == "/pans/api/memories/query")
+            .filter_map(|r| r.body_json().ok())
+            .collect();
+        assert_eq!(queries.len(), 2, "one query per dynamic layer");
+        assert!(queries.contains(&json!({
+            "query": "测试怎么跑", "memory_type": "preference", "tier": "context",
+            "scope": "user", "user_id": "u42", "limit": 3
+        })));
+        assert!(queries.contains(&json!({
+            "query": "测试怎么跑", "scope": "global", "limit": 5
+        })));
+
+        // The profile list request must not require a pin.
+        let profile_get = requests
+            .iter()
+            .find(|r| r.url.query().is_some_and(|q| q.contains("memory_type=profile")))
+            .expect("profile request");
+        let query = profile_get.url.query().unwrap();
+        assert!(!query.contains("pinned"), "{query}");
+    }
+
+    #[tokio::test]
+    async fn prefetch_keeps_available_layers_when_one_fails() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/pans/api/memories"))
+            .and(wiremock::matchers::query_param("memory_type", "profile"))
+            .respond_with(wiremock::ResponseTemplate::new(500).set_body_string("boom"))
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/pans/api/memories"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!([
+                {"content": "用户喜欢简洁的中文回答", "memory_type": "preference"}
+            ])))
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/pans/api/memories/query"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!([])))
+            .mount(&server)
+            .await;
+
+        let block = prefetch(&reqwest::Client::new(), &cfg_for(&server), "hi").await;
+        assert!(block.contains("部分记忆层暂不可用"));
+        assert!(block.contains("核心画像"));
+        assert!(block.contains("### 稳定偏好"));
+        assert!(block.contains("用户喜欢简洁的中文回答"));
+        assert!(!block.contains("### 用户核心画像"));
     }
 
     #[tokio::test]
@@ -983,7 +1387,7 @@ mod tests {
         };
         let block = prefetch(&reqwest::Client::new(), &cfg, "hi").await;
         assert!(block.contains("### 记忆使用规则"));
-        assert!(!block.contains("### 用户偏好"));
+        assert!(!block.contains("### 稳定偏好"));
     }
 
     #[tokio::test]
@@ -1012,7 +1416,7 @@ mod tests {
         let block = prefetch(&reqwest::Client::new(), &cfg, "hi").await;
         assert!(block.contains("## 长期记忆（Pans 向量库）"));
         assert!(block.contains("memory_search"));
-        assert!(!block.contains("### 用户偏好"));
+        assert!(!block.contains("### 稳定偏好"));
         assert_eq!(server.received_requests().await.unwrap().len(), 0);
     }
 

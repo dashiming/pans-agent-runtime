@@ -1112,6 +1112,14 @@ mod tests {
             let memory = wiremock::MockServer::start().await;
             wiremock::Mock::given(wiremock::matchers::method("GET"))
                 .and(wiremock::matchers::path("/pans/api/memories"))
+                .and(wiremock::matchers::query_param("memory_type", "profile"))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!([
+                    {"id": "c1", "content": "用户是后端工程师，主要写 Rust", "memory_type": "profile"}
+                ])))
+                .mount(&memory)
+                .await;
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path("/pans/api/memories"))
                 .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!([
                     {"id": "p1", "content": "用户偏好：回答要简洁", "memory_type": "preference",
                      "metadata": {"pinned": true}}
@@ -1215,8 +1223,11 @@ mod tests {
 
         let system = bodies[0]["messages"][0]["content"].as_str().unwrap();
         assert!(system.contains("## 长期记忆（Pans 向量库）"));
-        assert!(system.contains("### 用户偏好（已置顶）"));
+        assert!(system.contains("### 用户核心画像"));
+        assert!(system.contains("用户是后端工程师，主要写 Rust"));
+        assert!(system.contains("### 稳定偏好"));
         assert!(system.contains("用户偏好：回答要简洁"));
+        assert!(system.contains("### 相关记忆（动态）"));
         assert!(system.contains("全局知识：测试用 cargo test"));
     }
 
