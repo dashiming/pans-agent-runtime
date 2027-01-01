@@ -14,6 +14,9 @@ pub struct LlmConfig {
     pub api_key: String,
     pub model: String,
     pub max_rounds: usize,
+    /// When set, the three memory tools are exposed and the latest user
+    /// message is used to prefetch long-term memory into the system prompt.
+    pub memory: Option<crate::memory::MemoryConfig>,
 }
 
 impl Default for LlmConfig {
@@ -23,6 +26,7 @@ impl Default for LlmConfig {
             api_key: String::new(),
             model: "local27b/qwen4-35b-a3b".to_string(),
             max_rounds: 60,
+            memory: None,
         }
     }
 }
@@ -199,6 +203,31 @@ pub fn tool_count() -> usize {
     tool_name_list().len()
 }
 
+/// The 13 base tools plus the three memory tools.
+pub fn tool_defs_with_memory() -> Value {
+    extend_tool_defs(tool_defs(), &crate::memory::tool_defs())
+}
+
+/// The 13 base tool names plus the three memory tool names.
+pub fn tool_names_with_memory() -> Vec<&'static str> {
+    let mut names = tool_name_list();
+    names.extend_from_slice(&crate::memory::tool_name_list());
+    names
+}
+
+pub fn tool_count_with_memory() -> usize {
+    tool_names_with_memory().len()
+}
+
+/// Append `extra` tool definitions to a `tool_defs()`-shaped JSON array.
+fn extend_tool_defs(base: Value, extra: &Value) -> Value {
+    let mut items = base.as_array().cloned().unwrap_or_default();
+    if let Some(extra) = extra.as_array() {
+        items.extend(extra.iter().cloned());
+    }
+    Value::Array(items)
+}
+
 /// System prompt for the White agent.
 pub fn system_prompt(cwd: &Path) -> String {
     format!(
@@ -287,6 +316,43 @@ fn looks_like_pseudo_tool_call(text: &str) -> bool {
     MARKERS.iter().any(|m| lowered.contains(m))
 }
 
+/// The latest user message text, used as the memory prefetch query. Falls back
+/// to the working directory when the conversation carries no user turn.
+fn memory_query(messages: &[Value], cwd: &Path) -> String {
+    let latest = messages
+        .iter()
+        .rev()
+        .find(|m| m.get("role").and_then(|v| v.as_str()) == Some("user"))
+        .and_then(|m| m.get("content"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if latest.is_empty() {
+        cwd.display().to_string()
+    } else {
+        latest.to_string()
+    }
+}
+
+/// Append the long-term memory block to the system message, when memory is on.
+async fn prefetch_into_system_prompt(
+    http: &reqwest::Client,
+    messages: &mut Vec<Value>,
+    cfg: &LlmConfig,
+    cwd: &Path,
+) -> anyhow::Result<()> {
+    let Some(mem) = &cfg.memory else {
+        return Ok(());
+    };
+    let query = memory_query(messages, cwd);
+    let block = crate::memory::prefetch(http, mem, &query).await;
+    if let Some(system) = messages.first_mut() {
+        let base = system["content"].as_str().unwrap_or("");
+        system["content"] = json!(format!("{base}\n\n{block}"));
+    }
+    Ok(())
+}
+
 /// Result of a single `run_turn` invocation.
 #[derive(Debug)]
 pub struct RunTurnResult {
@@ -312,8 +378,13 @@ pub async fn run_turn(
         messages.insert(0, json!({"role": "system", "content": system_prompt(cwd)}));
     }
 
+    prefetch_into_system_prompt(http, messages, cfg, cwd).await?;
+
     let url = chat_url(&cfg.base_url);
-    let tools = tool_defs();
+    let tools = match &cfg.memory {
+        Some(_) => tool_defs_with_memory(),
+        None => tool_defs(),
+    };
     let max_rounds = cfg.max_rounds.clamp(1, 500);
 
     for round in 0..max_rounds {
@@ -471,6 +542,11 @@ pub async fn run_turn(
 
             let result = if name == "shell" || name == "exec" {
                 llm_shell(&args, cwd).await
+            } else if crate::memory::is_memory_tool(&name) {
+                match &cfg.memory {
+                    Some(mem) => crate::memory::execute_tool(http, mem, &name, &args).await,
+                    None => Err(anyhow!("memory tools are not configured")),
+                }
             } else if tool_name_list().contains(&name.as_str()) {
                 ops::execute_op(&name, &args).await
             } else {
@@ -605,6 +681,30 @@ mod tests {
     }
 
     #[test]
+    fn memory_tools_extend_the_base_tool_set() {
+        assert_eq!(tool_count_with_memory(), 16);
+
+        let defs = tool_defs_with_memory();
+        let arr = defs.as_array().unwrap();
+        assert_eq!(arr.len(), 16);
+        let names: Vec<&str> = arr
+            .iter()
+            .map(|t| t["function"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, tool_names_with_memory());
+        assert_eq!(&names[..13], tool_name_list().as_slice());
+        assert_eq!(&names[13..], ["memory_search", "memory_write", "memory_recall"]);
+
+        // The base definition set stays at 13 for backward compatibility.
+        assert_eq!(tool_defs().as_array().unwrap().len(), 13);
+    }
+
+    #[test]
+    fn llm_config_has_no_memory_by_default() {
+        assert!(LlmConfig::default().memory.is_none());
+    }
+
+    #[test]
     fn llm_config_default() {
         let cfg = LlmConfig::default();
         assert_eq!(cfg.max_rounds, 60);
@@ -709,6 +809,7 @@ mod tests {
                 api_key: String::new(),
                 model: "mock-model".to_string(),
                 max_rounds,
+                memory: None,
             }
         }
     }
@@ -773,6 +874,7 @@ mod tests {
             api_key: String::new(),
             model: model.to_string(),
             max_rounds,
+            memory: None,
         }
     }
 
@@ -987,6 +1089,213 @@ mod tests {
         assert!(!looks_like_pseudo_tool_call("全部结果：A B C"));
         assert!(!looks_like_pseudo_tool_call(""));
         assert!(!looks_like_pseudo_tool_call("the echo command returned 0"));
+    }
+
+    /// Same in-order mock server, but a separate wiremock server fronts the
+    /// Pans memory API so the two endpoints can be told apart by path.
+    struct MemoryMocks {
+        llm: MockServer,
+        memory: wiremock::MockServer,
+    }
+
+    impl MemoryMocks {
+        async fn new(responses: Vec<(&'static str, Value)>) -> Self {
+            let memory = wiremock::MockServer::start().await;
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path("/pans/api/memories"))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!([
+                    {"id": "p1", "content": "用户偏好：回答要简洁", "memory_type": "preference"}
+                ])))
+                .mount(&memory)
+                .await;
+            wiremock::Mock::given(wiremock::matchers::method("POST"))
+                .and(wiremock::matchers::path("/pans/api/memories/query"))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!([
+                    {"id": "k1", "content": "全局知识：测试用 cargo test", "memory_type": "knowledge"}
+                ])))
+                .mount(&memory)
+                .await;
+            Self {
+                llm: MockServer::new(responses).await,
+                memory,
+            }
+        }
+
+        fn config(&self, max_rounds: usize) -> LlmConfig {
+            LlmConfig {
+                memory: Some(crate::memory::MemoryConfig {
+                    base_url: self.memory.uri(),
+                    ..Default::default()
+                }),
+                ..config_with_model(
+                    &self.llm.base_url(),
+                    "mock-model",
+                    max_rounds,
+                )
+            }
+        }
+
+        async fn bodies(&self) -> Vec<Value> {
+            self.llm.bodies().await
+        }
+    }
+
+    /// A memory tool name with minimal valid arguments, for canned responses.
+    fn memory_tool_call_response(id: &str, name: &str) -> Value {
+        let arguments = match name {
+            "memory_write" => json!({"content": "端口 8790 是 Pans 记忆服务", "memory_type": "knowledge"}),
+            "memory_search" => json!({"query": "记忆服务"}),
+            _ => json!({}),
+        };
+        tool_call_response(id, name, arguments)
+    }
+
+    fn tool_call_response(id: &str, name: &str, arguments: Value) -> Value {
+        json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": id,
+                        "type": "function",
+                        "function": {
+                            "name": name,
+                            "arguments": arguments.to_string(),
+                        },
+                    }],
+                }
+            }]
+        })
+    }
+
+    #[tokio::test]
+    async fn memory_config_exposes_memory_tools_and_prefetched_system_prompt() {
+        let mock = MemoryMocks::new(vec![("200", text_response("done"))]).await;
+        let mut messages = vec![json!({"role": "user", "content": "测试怎么跑"})];
+        run_turn(
+            &reqwest::Client::new(),
+            &mut messages,
+            &mock.config(3),
+            Path::new("/tmp"),
+            &noop(),
+        )
+        .await
+        .unwrap();
+
+        let bodies = mock.bodies().await;
+        assert_eq!(bodies.len(), 1, "only the first round offers tools");
+
+        let names: Vec<&str> = bodies[0]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["function"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names.len(), 16);
+        assert!(names.contains(&"memory_search"));
+        assert!(names.contains(&"memory_write"));
+        assert!(names.contains(&"memory_recall"));
+
+        let system = bodies[0]["messages"][0]["content"].as_str().unwrap();
+        assert!(system.contains("## 长期记忆（Pans 向量库）"));
+        assert!(system.contains("用户偏好：回答要简洁"));
+        assert!(system.contains("全局知识：测试用 cargo test"));
+    }
+
+    #[tokio::test]
+    async fn memory_tool_call_is_routed_to_the_memory_service() {
+        let mock = MemoryMocks::new(vec![
+            ("200", memory_tool_call_response("call_1", "memory_write")),
+            ("200", text_response("done")),
+        ])
+        .await;
+
+        let mut messages = vec![json!({"role": "user", "content": "记住这件事"})];
+        let result = run_turn(
+            &reqwest::Client::new(),
+            &mut messages,
+            &mock.config(3),
+            Path::new("/tmp"),
+            &noop(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(result.final_text, "done");
+        assert_eq!(result.rounds, 2);
+
+        let request = mock
+            .memory
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|r| {
+                r.method == "POST"
+                    && r.url.path() == "/pans/api/memories"
+                    && r.body_json::<Value>()
+                        .ok()
+                        .and_then(|b| b["content"].as_str().map(str::to_string))
+                        .is_some_and(|c| c.starts_with("端口"))
+            })
+            .expect("memory write request");
+        let body: Value = request.body_json().unwrap();
+        assert_eq!(body["memory_type"], json!("knowledge"));
+        assert_eq!(body["metadata"]["scope"], json!("global"));
+    }
+
+    #[tokio::test]
+    async fn memory_tool_error_is_returned_as_tool_result_not_fatal() {
+        let mock = MockServer::new(vec![
+            ("200", memory_tool_call_response("call_1", "memory_search")),
+            ("200", text_response("recovered")),
+        ])
+        .await;
+        let cfg = LlmConfig {
+            memory: Some(crate::memory::MemoryConfig {
+                base_url: "http://127.0.0.1:1".to_string(),
+                ..Default::default()
+            }),
+            ..config_with_model(&mock.base_url(), "mock-model", 3)
+        };
+
+        let mut messages = vec![json!({"role": "user", "content": "hi"})];
+        let result = run_turn(
+            &reqwest::Client::new(),
+            &mut messages,
+            &cfg,
+            Path::new("/tmp"),
+            &noop(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(result.final_text, "recovered");
+        assert_eq!(result.rounds, 2);
+
+        let bodies = mock.bodies().await;
+        let tool_message = bodies[1]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["role"] == json!("tool"))
+            .expect("tool result message");
+        assert!(tool_message["content"].as_str().unwrap().contains("error"));
+    }
+
+    #[test]
+    fn memory_query_prefers_latest_user_message() {
+        let messages = vec![
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "user", "content": "第一个问题"}),
+            json!({"role": "assistant", "content": "答案"}),
+            json!({"role": "user", "content": "第二个问题"}),
+        ];
+        assert_eq!(memory_query(&messages, Path::new("/tmp")), "第二个问题");
+
+        let no_user = vec![json!({"role": "assistant", "content": "答案"})];
+        assert_eq!(memory_query(&no_user, Path::new("/tmp")), "/tmp");
     }
 
     #[test]
