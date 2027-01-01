@@ -14,7 +14,7 @@ pub struct LlmConfig {
     pub api_key: String,
     pub model: String,
     pub max_rounds: usize,
-    /// When set, the three memory tools are exposed and the latest user
+    /// When set, the five memory tools are exposed and the latest user
     /// message is used to prefetch long-term memory into the system prompt.
     pub memory: Option<crate::memory::MemoryConfig>,
 }
@@ -203,12 +203,12 @@ pub fn tool_count() -> usize {
     tool_name_list().len()
 }
 
-/// The 13 base tools plus the three memory tools.
+/// The 13 base tools plus the five memory tools.
 pub fn tool_defs_with_memory() -> Value {
     extend_tool_defs(tool_defs(), &crate::memory::tool_defs())
 }
 
-/// The 13 base tool names plus the three memory tool names.
+/// The 13 base tool names plus the five memory tool names.
 pub fn tool_names_with_memory() -> Vec<&'static str> {
     let mut names = tool_name_list();
     names.extend_from_slice(&crate::memory::tool_name_list());
@@ -682,18 +682,27 @@ mod tests {
 
     #[test]
     fn memory_tools_extend_the_base_tool_set() {
-        assert_eq!(tool_count_with_memory(), 16);
+        assert_eq!(tool_count_with_memory(), 18);
 
         let defs = tool_defs_with_memory();
         let arr = defs.as_array().unwrap();
-        assert_eq!(arr.len(), 16);
+        assert_eq!(arr.len(), 18);
         let names: Vec<&str> = arr
             .iter()
             .map(|t| t["function"]["name"].as_str().unwrap())
             .collect();
         assert_eq!(names, tool_names_with_memory());
         assert_eq!(&names[..13], tool_name_list().as_slice());
-        assert_eq!(&names[13..], ["memory_search", "memory_write", "memory_recall"]);
+        assert_eq!(
+            &names[13..],
+            [
+                "memory_search",
+                "memory_write",
+                "memory_update",
+                "memory_delete",
+                "memory_recall"
+            ]
+        );
 
         // The base definition set stays at 13 for backward compatibility.
         assert_eq!(tool_defs().as_array().unwrap().len(), 13);
@@ -1104,13 +1113,18 @@ mod tests {
             wiremock::Mock::given(wiremock::matchers::method("GET"))
                 .and(wiremock::matchers::path("/pans/api/memories"))
                 .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!([
-                    {"id": "p1", "content": "用户偏好：回答要简洁", "memory_type": "preference"}
+                    {"id": "p1", "content": "用户偏好：回答要简洁", "memory_type": "preference",
+                     "metadata": {"pinned": true}}
                 ])))
                 .mount(&memory)
                 .await;
             wiremock::Mock::given(wiremock::matchers::method("POST"))
                 .and(wiremock::matchers::path("/pans/api/memories/query"))
-                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!([
+                .and(wiremock::matchers::header(
+                    "content-type",
+                    "application/json",
+                ))
+                    .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!([
                     {"id": "k1", "content": "全局知识：测试用 cargo test", "memory_type": "knowledge"}
                 ])))
                 .mount(&memory)
@@ -1192,13 +1206,16 @@ mod tests {
             .iter()
             .map(|t| t["function"]["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names.len(), 16);
+        assert_eq!(names.len(), 18);
         assert!(names.contains(&"memory_search"));
         assert!(names.contains(&"memory_write"));
+        assert!(names.contains(&"memory_update"));
+        assert!(names.contains(&"memory_delete"));
         assert!(names.contains(&"memory_recall"));
 
         let system = bodies[0]["messages"][0]["content"].as_str().unwrap();
         assert!(system.contains("## 长期记忆（Pans 向量库）"));
+        assert!(system.contains("### 用户偏好（已置顶）"));
         assert!(system.contains("用户偏好：回答要简洁"));
         assert!(system.contains("全局知识：测试用 cargo test"));
     }
